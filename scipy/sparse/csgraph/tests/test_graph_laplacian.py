@@ -358,8 +358,10 @@ def test_format(dtype, arr_type, normed, symmetrized, use_out_degree, form):
     Lm = L(np.eye(n, dtype=mat.dtype)).astype(dtype)
     _assert_allclose_sparse(Lm, Lo, rtol=2e-7, atol=2e-7)
     x = np.arange(6).reshape(3, 2)
+    y = L(x)
+    assert_allclose(L(x[:, 0]), y[:, 0])
     if not (normed and dtype in INT_DTYPES):
-        assert_allclose(L(x), Lo @ x)
+        assert_allclose(y, Lo @ x)
     else:
         # Normalized Lo is casted to integer, but L() is not
         pass
