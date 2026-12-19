@@ -207,6 +207,57 @@ class TestMGCStat:
         _, pvalue, _ = stats.multiscale_graphcorr(x, y, random_state=1)
         assert_allclose(pvalue, 1/1001)
 
+    def test_permutation_ties(self):
+        # gh-27180: the first permutation preserves both groups of x.
+        # All seven other permutations have strictly smaller statistics.
+        x = np.array([0, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1])
+        y = np.array([0.4, 1.3, 0.6, -0.9, -2., 2.4, 1., 3.5, 1.8, 1.3, 0.3, 2.4])
+        with pytest.warns(RuntimeWarning, match="number of replications"):
+            res = stats.multiscale_graphcorr(x, y, reps=8, random_state=17)
+        assert_allclose(res.pvalue, 2/9)
+
+    def test_permutation_ties_at_zero(self):
+        # The two pairs of ones are disjoint. This gives statistic zero
+        # in exact arithmetic. Only the last permutation breaks disjointness.
+        x = np.array([0, 0, 0, 1, 0, 0, 0, 0, 1, 0])
+        y = np.array([0, 0, 0, 0, 0, 0, 1, 1, 0, 0])
+        with pytest.warns(RuntimeWarning, match="number of replications"):
+            res = stats.multiscale_graphcorr(x, y, reps=8, random_state=0)
+        assert_allclose(res.statistic, 0, atol=1e-14)
+        assert_allclose(res.pvalue, 8/9)
+
+    def test_distinct_near_ties(self):
+        # Three out of eight scores are strictly lower by about 6e-15.
+        # Treating them as tied would give a p-value of 1.
+        x = np.array([0, 0, 0, 1, 0, 0, 1, 0, 0, 0])
+        y = np.array([0, 0, 0, 0, 0, 0, 1 + 2.**-44, 1, 0, 0])
+        with pytest.warns(RuntimeWarning, match="number of replications"):
+            res = stats.multiscale_graphcorr(x, y, reps=8, random_state=1)
+        assert_allclose(res.pvalue, 6/9)
+
+    def test_permutation_ties_by_relabeling(self):
+        # The permutation preserves x. Centering this near-equidistant
+        # distance matrix can make a relative tolerance insufficient.
+        x = np.array([0, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1])
+        y = np.array([2, 4, 2, 1, 3, 0, 3, 3, 2, 0, 3, 4])
+        dx = abs(x[:, None] - x)
+        dy = 1 - np.eye(12) + 2.**-51 * abs(y[:, None] - y)
+        with pytest.warns(RuntimeWarning, match="number of replications"):
+            res = stats.multiscale_graphcorr(dx, dy, compute_distance=None,
+                                             reps=1, random_state=17)
+        assert_equal(res.pvalue, 1.)
+
+    def test_permutation_ties_by_reflection(self):
+        # The permutation swaps the two labels of x while preserving dx.
+        x = np.arange(12) % 2
+        y = np.array([2, 0, 3, 0, 3, 2, 1, 3, 4, 3, 3, 0])
+        dx = abs(x[:, None] - x)
+        dy = 1 - np.eye(12) + 2.**-51 * abs(y[:, None] - y)
+        with pytest.warns(RuntimeWarning, match="number of replications"):
+            res = stats.multiscale_graphcorr(dx, dy, compute_distance=None,
+                                             reps=1, random_state=836)
+        assert_equal(res.pvalue, 1.)
+
     def test_zero_distance_matrix_index_error(self):
         # regression test for zero distance
         # matrix IndexError issue; see gh-19769

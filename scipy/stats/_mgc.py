@@ -1,4 +1,5 @@
 import warnings
+from fractions import Fraction
 import numpy as np
 
 from scipy._lib._array_api import xp_capabilities
@@ -15,10 +16,60 @@ __all__ = ['multiscale_graphcorr']
 # FROM MGCPY: https://github.com/neurodata/mgcpy
 
 
+def _selected_key(x, y, info):
+    """Signed squared correlation at the selected scale, with integer sums."""
+    shape = info['stat_mgc_map'].shape
+    scales = info['opt_scale'] if min(shape) > 1 else shape
+
+    def centered(distance, k, full):
+        # Multiplication by a common positive denominator and (n-1)
+        # cancels in the correlation. Float denominators are powers of two.
+        levels, index = np.unique(distance, return_inverse=True)
+        pairs = [float(v).as_integer_ratio() for v in levels]
+        scale = max(b for _, b in pairs)
+        values = [a * (scale // b) for a, b in pairs]
+
+        # Centered magnitudes are bounded by 2*n*max(abs(values)).
+        # The sum of n*n products must fit before conversion to Python int.
+        limit = 2 * distance.size * max(map(abs, values))
+        dtype = np.int64 if limit**2 < 2**63 else object
+        data = np.asarray(values, dtype=dtype)[index].reshape(distance.shape)
+        data = (len(data) - 1)*data - data.sum(axis=0)
+        np.fill_diagonal(data, 0)
+        if k < full:
+            for j, col in enumerate(distance.T):
+                levels = np.unique(col)
+                if len(levels) > k:
+                    data[col > levels[k - 1], j] = 0
+        return data
+
+    def cov(a, b):
+        return a.size * int((a * b.T).sum()) - int(a.sum()) * int(b.sum())
+
+    a = centered(x, scales[0], shape[0])
+    b = centered(y, scales[1], shape[1])
+    vx, vy = cov(a, a), cov(b, b)
+    if vx <= 0 or vy <= 0:
+        return 0
+    c = cov(a, b)
+    return min(1, Fraction(c * abs(c), vx * vy))
+
+
+def _distance_labels(a):
+    # Equal labels allow exchanging both axes without changing the matrix.
+    if not np.array_equal(a, a.T):
+        a = np.column_stack((a, a.T))
+    return np.unique(a, axis=0, return_inverse=True)[1].ravel()
+
+
 class _ParallelP:
     """Helper function to calculate parallel p-value."""
 
-    def __init__(self, x, y, random_states):
+    def __init__(self, x, y, random_states, stat):
+        self.stat = stat
+        self.x_group = len(y) * _distance_labels(x)
+        self.y_group = _distance_labels(y)
+        self.pairs = np.sort(self.x_group + self.y_group)
         self.x = x
         self.y = y
         self.random_states = random_states
@@ -28,9 +79,22 @@ class _ParallelP:
         permy = self.y[order][:, order]
 
         # calculate permuted stats, store in null distribution
-        perm_stat = _mgc_stat(self.x, permy)[0]
-
-        return perm_stat
+        perm_stat, info = _mgc_stat(self.x, permy)
+        # An unchanged multiset of paired labels proves a tie at all scales.
+        pairs = np.sort(self.x_group + self.y_group[order])
+        if np.array_equal(pairs, self.pairs):
+            return perm_stat, True, None
+        # A reflection can exchange entire groups and still leave one of
+        # the two distance matrices invariant under the permutation.
+        if (np.array_equal(self.x[order[0], order], self.x[0])
+                and np.array_equal(self.x[np.ix_(order, order)], self.x)):
+            return perm_stat, True, None
+        if np.array_equal(permy[0], self.y[0]) and np.array_equal(permy, self.y):
+            return perm_stat, True, None
+        # This window requests a second calculation. It does not declare a tie.
+        if abs(perm_stat - self.stat) <= np.sqrt(np.finfo(float).eps):
+            return perm_stat, None, _selected_key(self.x, permy, info)
+        return perm_stat, perm_stat >= self.stat, None
 
 
 def _perm_test(x, y, stat, reps=1000, workers=-1, random_state=None):
@@ -76,13 +140,24 @@ def _perm_test(x, y, stat, reps=1000, workers=-1, random_state=None):
     random_states = [np.random.RandomState(rng_integers(random_state, 1 << 32,
                      size=4, dtype=np.uint32)) for _ in range(reps)]
 
-    # parallelizes with specified workers over number of reps and set seeds
-    parallelp = _ParallelP(x=x, y=y, random_states=random_states)
-    with MapWrapper(workers) as mapwrapper:
-        null_dist = np.array(list(mapwrapper(parallelp, range(reps))))
+    if reps == 0:
+        return 1.0, np.empty(0)
 
-    # calculate p-value and significant permutation map through list
-    pvalue = (1 + (null_dist >= stat).sum()) / (1 + reps)
+    # parallelizes with specified workers over number of reps and set seeds
+    parallelp = _ParallelP(x=x, y=y, random_states=random_states, stat=stat)
+    reference = None
+    count = 0
+    null_dist = np.empty(reps)
+    with MapWrapper(workers) as mapwrapper:
+        results = mapwrapper(parallelp, range(reps))
+        for i, (value, keep, key) in zip(range(reps), results, strict=True):
+            null_dist[i] = value
+            if keep is None:
+                if reference is None:
+                    reference = _selected_key(x, y, _mgc_stat(x, y)[1])
+                keep = key >= reference
+            count += keep
+    pvalue = (1 + count) / (1 + reps)
 
     return pvalue, null_dist
 
@@ -231,7 +306,13 @@ def multiscale_graphcorr(x, y, compute_distance=_euclidean_dist, reps=1000,
     is completed by first randomly permuting :math:`y` to estimate the null
     distribution and then calculating the probability of observing a test
     statistic, under the null, at least as extreme as the observed test
-    statistic.
+    statistic. Permutations preserving the multiset of paired distance
+    profiles or either distance matrix are counted as ties. To limit the
+    effect of roundoff, close statistics are compared at their selected
+    scales using the original
+    floating-point distances and exact integer sums. The returned null
+    distribution retains the floating-point values, so direct comparison
+    of these values can give a different result.
 
     MGC requires at least 5 samples to run with reliable results. It can also
     handle high-dimensional data sets.
